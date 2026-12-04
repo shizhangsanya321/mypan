@@ -27,6 +27,7 @@ import (
 	"net/url"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -152,6 +153,12 @@ func (c *Client) QueryCodes(ctx context.Context, codes []string) (QueryResult, e
 		if strings.Contains(out.Body, "人机验证") || strings.Contains(out.Body, `"verify"`) {
 			return QueryResult{}, ErrNeedVerify
 		}
+		// 限流：站点明确说了「一分钟后再试」并给了 retry_after。
+		// 必须当成一种**独立的、可等待**的状态返回，不能混进通用错误 ——
+		// 上层据此停一轮，而不是换个番号接着问（见 ErrRateLimited 的注释）。
+		if strings.Contains(out.Body, `"rate"`) || strings.Contains(out.Body, "请求过于频繁") {
+			return QueryResult{}, &ErrRateLimited{RetryAfter: parseRetryAfter(out.Body)}
+		}
 		return QueryResult{}, fmt.Errorf("LTX 查询失败（%s）: %s", out.Stage, truncate(out.Body+out.Msg, 240))
 	}
 
@@ -181,6 +188,50 @@ func (c *Client) QueryCodes(ctx context.Context, codes []string) (QueryResult, e
 	res := QueryResult{Items: confirmed, Total: resp.CatalogTotal}
 	c.queryCachePut(key, res)
 	return res, nil
+}
+
+// parseRetryAfter 从站点的限流响应里读出 retry_after 秒数。
+//
+// # 为什么要处理两种形态
+//
+// 站点原始响应是：
+//
+//	{"error":"请求过于频繁，请一分钟后再试","reason":"rate","retry_after":60}
+//
+// 但它到我们这儿时是**被包了一层的**：页面脚本返回的是
+// `{"ok":false,"stage":"query","body":"{…转义后的原始 JSON…}"}`，
+// 于是正文里的引号变成 `\"retry_after\":60`。
+//
+// 所以两种形态都要认：`"retry_after":` 与 `\"retry_after\":`。
+// 只认前者的话，真实链路上永远解析不出数值 —— 那等于限流保护形同虚设
+// （2026-12-03 那次 trawl 被拖垮就是这个原因之一）。
+//
+// 抠不到就给 0，由上层用默认等待时长兜底。
+func parseRetryAfter(body string) time.Duration {
+	var rest string
+	for _, key := range []string{`\"retry_after\"`, `"retry_after"`} {
+		if i := strings.Index(body, key); i >= 0 {
+			rest = body[i+len(key):]
+			break
+		}
+	}
+	if rest == "" {
+		return 0
+	}
+	// 跳过 `: ` 与可能的引号
+	rest = strings.TrimLeft(rest, " :\"")
+	end := 0
+	for end < len(rest) && rest[end] >= '0' && rest[end] <= '9' {
+		end++
+	}
+	if end == 0 {
+		return 0
+	}
+	secs, err := strconv.Atoi(rest[:end])
+	if err != nil || secs <= 0 || secs > 3600 {
+		return 0
+	}
+	return time.Duration(secs) * time.Second
 }
 
 // queryScriptTemplate 是在页面里跑的查询脚本。
@@ -233,15 +284,40 @@ const queryScriptTemplate = `(async () => {
 //
 // 只在「想摸底这一站有多少东西」时用；详情页那一档走 QueryCodes。
 func (c *Client) Items(ctx context.Context, offset, limit int) (QueryResult, error) {
-	// 只用一次带 query 的诊断调用即可：目录接口不加密（content-type 是
-	// application/json），但同样要过 CF，所以仍然经 trawl。
+	// 与 query 一样：**先握手拿 sid，再带着会话头去要目录**。
+	//
+	// 之前这里直接裸 GET /api/items，不带 X-LTX-Session —— 站点回 428
+	// （reason=cryptoSession），而 428 的 content-type 也是 application/json，
+	// 于是被当成正常响应解析出空 items，`total` 恒为 0。
+	// 界面上就是「连通成功，目录 0 部」—— 看着像这一站没东西。
 	script := `(async () => {
+  const b64u = (b) => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"");
+  const ub64u = (s) => { const t = atob(s.replace(/-/g,"+").replace(/_/g,"/") + "=".repeat((4 - s.length % 4) % 4)); const n = new Uint8Array(t.length); for (let i=0;i<t.length;i++) n[i]=t.charCodeAt(i); return n; };
+  const MS = "ltx-api-response-v1"; const enc = new TextEncoder();
   try {
-    const r = await fetch("/api/items", { credentials:"include", headers:{ "Accept":"application/json" } });
+    const key = await crypto.subtle.generateKey({ name:"ECDH", namedCurve:"P-256" }, false, ["deriveBits"]);
+    const pub = new Uint8Array(await crypto.subtle.exportKey("raw", key.publicKey));
+    const sres = await fetch("/api/crypto/session", { method:"POST", credentials:"include",
+      headers:{ "Content-Type":"application/json" }, body: JSON.stringify({ v:1, publicKey: b64u(pub.buffer) }) });
+    if (!sres.ok) return JSON.stringify({ ok:false, stage:"session", status:sres.status, body:(await sres.text()).slice(0,200) });
+    const s = await sres.json();
+    const rid = b64u(crypto.getRandomValues(new Uint8Array(16)).buffer);
+    const r = await fetch("/api/items", { credentials:"include",
+      headers:{ "Accept":"application/json", "X-LTX-Session": s.sid, "X-LTX-Request": rid } });
     const ct = (r.headers.get("content-type")||"").toLowerCase();
-    const t = await r.text();
-    if (!ct.includes("json")) return JSON.stringify({ ok:false, stage:"items", status:r.status, ct:ct, body:t.slice(0,200) });
-    return JSON.stringify({ ok:true, data: JSON.parse(t) });
+    if (!ct.includes("vnd.ltx.encrypted")) {
+      const t = await r.text();
+      return JSON.stringify({ ok:false, stage:"items", status:r.status, ct:ct, body:t.slice(0,200) });
+    }
+    const srvKey = await crypto.subtle.importKey("raw", ub64u(s.publicKey), { name:"ECDH", namedCurve:"P-256" }, false, []);
+    const shared = await crypto.subtle.deriveBits({ name:"ECDH", public: srvKey }, key.privateKey, 256);
+    const hkdf = await crypto.subtle.importKey("raw", shared, "HKDF", false, ["deriveKey"]);
+    const aes = await crypto.subtle.deriveKey({ name:"HKDF", hash:"SHA-256", salt: ub64u(s.salt), info: enc.encode(MS + ":" + s.sid) }, hkdf, { name:"AES-GCM", length:256 }, false, ["decrypt"]);
+    const env = await r.json();
+    const aad = enc.encode(JSON.stringify([MS, env.sid, env.rid, "GET", "/api/items", r.status, env.encoding]));
+    let bytes = await crypto.subtle.decrypt({ name:"AES-GCM", iv: ub64u(env.iv), additionalData: aad }, aes, ub64u(env.body));
+    if (env.encoding === "gzip") bytes = await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer();
+    return JSON.stringify({ ok:true, data: JSON.parse(new TextDecoder().decode(bytes)) });
   } catch (e) { return JSON.stringify({ ok:false, stage:"exception", msg:String(e).slice(0,300) }); }
 })()`
 
@@ -378,6 +454,7 @@ func NameOf(uri string) string {
 	}
 	return ""
 }
+
 
 
 
