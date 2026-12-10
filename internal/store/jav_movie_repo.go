@@ -268,6 +268,17 @@ func javMovieOrder(f domain.JavMovieFilter) string {
 		return ` ORDER BY (score IS NULL OR score = 0), score ` + dir + `, release_date DESC`
 	case "release_date":
 		return ` ORDER BY (release_date = ''), release_date ` + dir + `, id DESC`
+	case "created_at":
+		// 「加入日期」= `created_at`，也就是**首次见到这部片**的时间
+		// （Upsert 刻意不用 INSERT OR REPLACE，就是为了不把它重置，见 Upsert 那段注释）。
+		//
+		// 它和 updated_at 不是一回事：`recent`（默认档）读的是 updated_at，
+		// 后台补简介 / 补侧车 / 回写字段都会把它推到现在 —— 想「最近加入的排最前」
+		// 必须用 created_at，用 updated_at 会变成「最近被后台动过的排最前」。
+		//
+		// 次级键用 id 同向：同一批落库（榜单一次写一整页）往往同秒，
+		// 没有它翻页时顺序会在两次请求间跳动。
+		return ` ORDER BY created_at ` + dir + `, id ` + dir
 	default:
 		return ` ORDER BY updated_at DESC, id DESC`
 	}
@@ -1053,6 +1064,41 @@ func (r *javMovieRepo) MarkHasLTX(ctx context.Context, movieID string) error {
 		return wrapDB(err)
 	}
 	return nil
+}
+
+// LTXFlags 批量回答「这几个 id 里哪些有 LTX 链接」。
+//
+// 一次 `IN (...)` 查询，不逐条问：搜索时这批 id 最多能到几百条（见
+// searchMaxPages × searchUpstreamPageSize），逐条查在 NAS 的慢盘上是几百次往返。
+//
+// 返回的 map **只含 has_ltx=1 的那些**（调用方拿 `flags[id]` 判，缺键即 false），
+// 这样参数里那些不存在的 id 不会被误判成「有」。
+func (r *javMovieRepo) LTXFlags(ctx context.Context, movieIDs []string) (map[string]bool, error) {
+	out := make(map[string]bool, len(movieIDs))
+	ids := make([]string, 0, len(movieIDs))
+	for _, id := range movieIDs {
+		if v := strings.TrimSpace(id); v != "" {
+			ids = append(ids, v)
+		}
+	}
+	if len(ids) == 0 {
+		return out, nil
+	}
+	rows, err := r.db.read.QueryContext(ctx,
+		`SELECT id FROM jav_movies WHERE has_ltx = 1 AND id IN (`+placeholders(len(ids))+`)`,
+		stringsToAny(ids)...)
+	if err != nil {
+		return nil, wrapDB(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, wrapDB(err)
+		}
+		out[id] = true
+	}
+	return out, wrapDB(rows.Err())
 }
 
 func (r *javMovieRepo) MarkLTXChecked(ctx context.Context, movieIDs []string) error {

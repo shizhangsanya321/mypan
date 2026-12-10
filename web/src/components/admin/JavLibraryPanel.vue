@@ -87,7 +87,14 @@ const page = ref(1);
 const pageSize = 60;
 const typeFilter = ref("");
 const yearFilter = ref("");
-const sortKey = ref("release_date");
+/**
+ * 排序键与方向。
+ *
+ * LTX 页的默认是「加入日期 倒序」—— 即**最近加进库的排最前**，
+ * 用 `created_at`（首次见到这部片的时间），不是 `updated_at`。
+ * 影库页保持原来的「上映日期 倒序」，一个字都没改。
+ */
+const sortKey = ref(props.ltxOnly ? "created_at" : "release_date");
 const sortDir = ref<"asc" | "desc">("desc");
 
 // —— 搜索状态 ——
@@ -251,12 +258,56 @@ const searchTypeLabel = computed(() => {
   return found && found.value !== "all" ? found.label : "";
 });
 
-/** 排序 chips。方向切换的语义照源码：新选中的默认倒序，再点一下翻转。 */
+/**
+ * 影库页的排序 chips。方向切换的语义照源码：新选中的默认倒序，再点一下翻转。
+ *
+ * ⚠️ LTX 页**不用这一组**（见 LTX_SORT_OPTIONS）：那一页多了一档「加入日期」，
+ * 四颗 chip 连着方向会挤成一长条，手机上一行放不下。
+ */
 const SORTS = [
   { key: "release_date", label: "上映日期", hasDir: true },
   { key: "score", label: "评分", hasDir: true },
   { key: "relevance", label: "相关度", hasDir: false },
 ];
+
+/**
+ * LTX 页的排序下拉。
+ *
+ * 与影库那组 chips 只差一档：多了「加入日期」（`created_at` = 首次见到这部片）。
+ *
+ * 文案只留「名字 + 箭头」，**不写括号说明**（用户 2026-12-10 明确要求）：
+ * 下拉的触发按钮只有两百来像素，「加入日期 ↓（最近加入）」会折成两行、
+ * 把一行高度撑成三行；而 ↓/↑ 本身已经说明方向，括号里那些话在菜单里
+ * 每种排序都占一行，纯属噪音。
+ *
+ * 值用 `key:dir` 拼成一个字符串（AppSelect 只吃字符串 value），
+ * 落到 sortKey / sortDir 这一对再发给后端（请求参数是分开的两个）。
+ */
+const LTX_SORT_OPTIONS = [
+  { value: "created_at:desc", label: "加入日期 ↓" },
+  { value: "created_at:asc", label: "加入日期 ↑" },
+  { value: "release_date:desc", label: "上映日期 ↓" },
+  { value: "release_date:asc", label: "上映日期 ↑" },
+  { value: "score:desc", label: "评分 ↓" },
+  { value: "score:asc", label: "评分 ↑" },
+  { value: "relevance", label: "相关度" },
+];
+
+/** 当前下拉项。这条只在 LTX 页渲染，默认就是「加入日期 倒序」。 */
+const ltxSortValue = ref("created_at:desc");
+
+function onLtxSortChange(value: string | number | boolean) {
+  // AppSelect 的 update:model-value 是 string | number | boolean（它同时给
+  // 数字档位与开关用），这里永远是字符串，但签名要兼容那个联合类型。
+  const [key, dir] = String(value).split(":");
+  sortKey.value = key || "created_at";
+  sortDir.value = dir === "asc" ? "asc" : "desc";
+  // 换排序等于重新查一遍：搜索态与列表态的页码都要归零 ——
+  // 否则会拿「第 3 页」去请求新顺序，而新顺序里的第 3 页不是原来那批。
+  page.value = 1;
+  searchPage.value = 1;
+  void reload();
+}
 
 /**
  * 停掉还在飞的那次搜索。切到本地影库 / 实体候选时也要叫一声，
@@ -404,6 +455,12 @@ async function loadSearch(append = false) {
         sort: sortKey.value,
         dir: sortDir.value,
         page: searchPage.value,
+        // LTX tab：搜索也只在「有 LTX 链接的影片」里搜。
+        //
+        // 不带这个的话，在 LTX 页搜「三上悠亜」会列出她**全部**作品，其中大部分
+        // 根本没有 LTX 链接 —— 用户看到的就是「这一页怎么不是 LTX 页」。
+        // 判据与主列表那条 ltx=1 同一个参数、同一列（has_ltx）。
+        ltx: props.ltxOnly ? "1" : undefined,
       },
       append ? undefined : searchAbort?.signal,
     );
@@ -805,7 +862,18 @@ defineExpose({ reload });
         style="width: 130px"
         @update:model-value="onFilterChange"
       />
-      <div class="jav-sort-chips">
+      <!-- LTX 页：排序用下拉（比 chips 多一档「加入日期」，四颗 chip 在手机上放不下）。
+           宽度与上面「筛选 / 年份」那两个下拉对齐（都是 130px）——
+           文案最长「加入日期 ↓」六个字，130px 装得下，再宽只是留白。
+           影库页保持原来那组 chips，一个像素都不动。 -->
+      <AppSelect
+        v-if="ltxOnly"
+        v-model="ltxSortValue"
+        :options="LTX_SORT_OPTIONS"
+        style="width: 130px"
+        @update:model-value="onLtxSortChange"
+      />
+      <div v-else class="jav-sort-chips">
         <button
           v-for="s in SORTS"
           :key="s.key"
